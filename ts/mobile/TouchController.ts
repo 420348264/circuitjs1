@@ -31,11 +31,118 @@ export interface TouchHost {
     openElement(elm: CircuitElm): void;
     openScope(index: number): void;
     closeSheet(): void;
+    showSelectionBar(count: number): void;
+    hideSelectionBar(): void;
     onPlaced(elm: CircuitElm | null): void;
     onElementMoved(elm: CircuitElm): void;
 }
 
-type Gesture = "none" | "pending" | "pan" | "pinch" | "elmDrag" | "wire" | "place" | "splitter" | "momentary";
+// Pure orthogonal-wire planner: given the finger's snapped grid positions it
+// decides the run direction and where elbows go. Kept free of the DOM and the
+// simulator so it can be unit-tested; TouchController feeds it finger positions
+// and commits the segments it reports.
+export class WirePlanner {
+    // a run turns only after the finger is this many grids off its axis
+    static readonly ELBOW_GRIDS = 2;
+    readonly start: GridPoint;
+    segStart: GridPoint;
+    dir: "h" | "v" | null = null;
+    // where the run last was (nearly) straight: a turn is measured from here,
+    // not from the run's start, so a long run can still turn
+    turnRef: GridPoint;
+    elbows: GridPoint[] = [];
+
+    constructor(start: GridPoint) {
+        this.start = { ...start };
+        this.segStart = { ...start };
+        this.turnRef = { ...start };
+    }
+
+    // Feed the finger's snapped grid position. Returns the elbow this move
+    // commits, or null.
+    move(f: GridPoint, grid: number): GridPoint | null {
+        if (this.dir == null) {
+            const dx = f.x - this.segStart.x, dy = f.y - this.segStart.y;
+            // no direction until the finger has moved two full grids: short
+            // wobbles near the start never lock a direction
+            if (Math.max(Math.abs(dx), Math.abs(dy)) < WirePlanner.ELBOW_GRIDS * grid)
+                return null;
+            this.dir = Math.abs(dx) >= Math.abs(dy) ? "h" : "v";
+        }
+        const off = this.dir === "h" ? f.y - this.segStart.y : f.x - this.segStart.x;
+        // while the finger is still (nearly) on the run's axis, remember where
+        // the run last was straight
+        if (Math.abs(off) < grid)
+            this.turnRef = { ...f };
+        // switch direction only once the finger has moved clearly off axis:
+        // at least two grids, and about twice as far off axis as it has moved
+        // along the axis since the run last was straight
+        const offSince = this.dir === "h" ? f.y - this.turnRef.y : f.x - this.turnRef.x;
+        const alongSince = this.dir === "h" ? f.x - this.turnRef.x : f.y - this.turnRef.y;
+        if (Math.abs(off) >= WirePlanner.ELBOW_GRIDS * grid &&
+            Math.abs(offSince) > 2 * Math.abs(alongSince)) {
+            const elbow: GridPoint = this.dir === "h"
+                ? { x: this.turnRef.x, y: this.segStart.y }
+                : { x: this.segStart.x, y: this.turnRef.y };
+            this.elbows.push(elbow);
+            this.segStart = elbow;
+            this.dir = this.dir === "h" ? "v" : "h";
+            this.turnRef = { ...elbow };
+            return elbow;
+        }
+        return null;
+    }
+
+    // end of the current run for a finger at f, locked to the run's axis
+    // (the start point while no direction is locked yet)
+    runEnd(f: GridPoint): GridPoint {
+        if (this.dir == null)
+            return { ...this.segStart };
+        return this.dir === "h"
+            ? { x: f.x, y: this.segStart.y }
+            : { x: this.segStart.x, y: f.y };
+    }
+
+    // A run that never reached the lock distance: lock its direction from the
+    // finger and return its axis-locked end, or null if it never moved a grid.
+    finish(f: GridPoint, grid: number): GridPoint | null {
+        if (this.dir != null)
+            return this.runEnd(f);
+        const dx = f.x - this.segStart.x, dy = f.y - this.segStart.y;
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < grid)
+            return null;
+        this.dir = Math.abs(dx) >= Math.abs(dy) ? "h" : "v";
+        return this.runEnd(f);
+    }
+}
+
+// What a box selection can see of an element: its bounding box and its
+// selected flag. (CircuitElm satisfies this structurally.)
+export interface BoxSelectable {
+    boundingBox: { x: number; y: number; width: number; height: number } | null;
+    setSelected(b: boolean): void;
+}
+
+// Select exactly the elements whose bounding box lies fully inside the
+// rectangle (either corner may be the anchor). A bounding box is one unit
+// wider than the element it bounds, so its far edge is compared inclusively.
+// Returns how many elements were selected.
+export function updateBoxSelection(elms: BoxSelectable[], x1: number, y1: number, x2: number, y2: number): number {
+    const rx1 = Math.min(x1, x2), ry1 = Math.min(y1, y2);
+    const rx2 = Math.max(x1, x2), ry2 = Math.max(y1, y2);
+    let n = 0;
+    for (const ce of elms) {
+        const bb = ce.boundingBox;
+        const inside = bb != null && bb.x >= rx1 && bb.y >= ry1 &&
+            bb.x + bb.width - 1 <= rx2 && bb.y + bb.height - 1 <= ry2;
+        ce.setSelected(inside);
+        if (inside)
+            n++;
+    }
+    return n;
+}
+
+type Gesture = "none" | "pending" | "pan" | "pinch" | "elmDrag" | "wire" | "place" | "splitter" | "momentary" | "selectBox";
 
 // Touch gestures on the canvas. Listens on the canvas wrapper in the capture phase and
 // stops the events there, so MouseManager's own touch handlers (on the canvas) never
@@ -66,17 +173,21 @@ export class TouchController {
     private wrapper: HTMLElement;
 
     // orthogonal wire drawing (wire mode): the polyline is planned in grid
-    // coordinates and previewed dashed on an overlay canvas; real WireElms
-    // are only created (one per straight run) when a segment is committed
-    // — at an elbow, or when the finger lifts. Nothing is drawn by the
-    // simulator while the finger is still down.
-    private wireStart: GridPoint = { x: 0, y: 0 };
-    private wireSegStart: GridPoint = { x: 0, y: 0 };
-    private wireDir: "h" | "v" | null = null;
-    private wireElbows: GridPoint[] = [];
+    // coordinates by WirePlanner and previewed dashed on an overlay canvas;
+    // real WireElms are only created (one per straight run) when a segment is
+    // committed — at an elbow, or when the finger lifts. Nothing is drawn by
+    // the simulator while the finger is still down.
+    private wirePlan: WirePlanner | null = null;
     private wireEnd: GridPoint = { x: 0, y: 0 };
     private wireOverlay: HTMLCanvasElement | null = null;
     private wireOverlayCtx: CanvasRenderingContext2D | null = null;
+
+    // box selection (edit mode): long-press on empty canvas, then drag
+    private selAnchor: GridPoint = { x: 0, y: 0 };
+    private selCurrent: GridPoint = { x: 0, y: 0 };
+    private selCount = 0;
+    private selOverlay: HTMLCanvasElement | null = null;
+    private selOverlayCtx: CanvasRenderingContext2D | null = null;
 
     // pinch state
     private pinchS0 = 1;
@@ -190,11 +301,23 @@ export class TouchController {
                 if (this.gesture !== "pending")
                     return;
                 this.gesture = "none";
+                this.host.hideSelectionBar();
                 if (this.startHit.elm != null)
                     this.host.openElement(this.startHit.elm);
                 else if (this.startHit.scope >= 0)
                     this.host.openScope(this.startHit.scope);
                 navigator.vibrate?.(10);
+            }, TouchController.LONG_PRESS_MS);
+        } else if (mode === "edit" && !this.isReadOnly() && this.app.circuitArea.contains(sx, sy)) {
+            // long-press on empty canvas: box-select, then drag. (The press
+            // has to be truly empty — HitTest.find() already returns the
+            // nearest element within a fingertip's radius — so a long-press on
+            // or near an element keeps its old behavior above.)
+            this.longPressTimer = setTimeout(() => {
+                this.longPressTimer = null;
+                if (this.gesture !== "pending")
+                    return;
+                this.beginBoxSelect();
             }, TouchController.LONG_PRESS_MS);
         }
     }
@@ -238,6 +361,15 @@ export class TouchController {
             break;
         case "wire": {
             this.wireMove(this.canvasX(x), this.canvasY(y));
+            break;
+        }
+        case "selectBox": {
+            const gx = this.hit.toGridX(this.canvasX(x)), gy = this.hit.toGridY(this.canvasY(y));
+            this.selCurrent = { x: gx, y: gy };
+            this.selCount = updateBoxSelection(this.app.ui.elmList,
+                this.selAnchor.x, this.selAnchor.y, gx, gy);
+            this.drawSelRect();
+            this.app.repaint();
             break;
         }
         case "place":
@@ -291,11 +423,30 @@ export class TouchController {
                 // finish the run at the finger's current spot, then create
                 // the last segment; the preview never becomes a wire on its own
                 this.wireMove(this.canvasX(x), this.canvasY(y));
-                this.commitWireSegment(this.wireSegStart, this.wireEnd);
+                const plan = this.wirePlan;
+                if (plan != null && plan.dir == null) {
+                    // a short run never reached the 2-grid lock: commit it
+                    // straight instead of dropping it
+                    const f = this.wireFingerGrid(this.canvasX(x), this.canvasY(y));
+                    if (plan.finish(f, TouchController.GRID) != null)
+                        this.wireEnd = this.wireConstrainedEnd(this.canvasX(x), this.canvasY(y));
+                }
+                if (plan != null)
+                    this.commitWireSegment(plan.segStart, this.wireEnd);
             }
             this.hideWireOverlay();
+            this.wirePlan = null;
             this.app.mouse.setMouseElm(null);
             break;
+        case "selectBox": {
+            this.hideSelOverlay();
+            if (!cancelled && this.selCount > 0)
+                this.host.showSelectionBar(this.selCount);
+            else
+                this.app.mouse.clearSelection();
+            this.app.repaint();
+            break;
+        }
         case "place":
             if (cancelled)
                 this.app.mouse.cancelToolbarDrag();
@@ -320,6 +471,11 @@ export class TouchController {
         case "wire":
             // the run in progress is only a dashed preview: nothing to undo
             this.hideWireOverlay();
+            this.wirePlan = null;
+            break;
+        case "selectBox":
+            this.hideSelOverlay();
+            this.app.mouse.clearSelection();
             break;
         case "place":
             this.app.mouse.cancelToolbarDrag();
@@ -375,6 +531,7 @@ export class TouchController {
             this.app.mouse.clearSelection();
             this.app.mouse.setMouseElm(null);
             this.host.closeSheet();
+            this.host.hideSelectionBar();
             // the (non-modal) property editor closes too, like a click on empty space
             CirSim.editDialog?.closeDialog();
             this.app.repaint();
@@ -387,6 +544,9 @@ export class TouchController {
                 this.releaseSwitch(elm);
             return;
         }
+        // a tap on an element replaces a box selection, if one is showing
+        this.app.mouse.clearSelection();
+        this.host.hideSelectionBar();
         this.host.openElement(elm);
     }
 
@@ -463,15 +623,16 @@ export class TouchController {
     // locked to the segment's axis, snapping to a post on the same axis
     // when there is one close by (a post off the axis would break the run)
     private wireConstrainedEnd(sx: number, sy: number): GridPoint {
+        const plan = this.wirePlan;
+        if (plan == null)
+            return this.wireFingerGrid(sx, sy);
         const f = this.wireFingerGrid(sx, sy);
-        if (this.wireDir == null)
-            return f;
-        const end: GridPoint = this.wireDir === "h"
-            ? { x: f.x, y: this.wireSegStart.y }
-            : { x: this.wireSegStart.x, y: f.y };
+        const end = plan.runEnd(f);
+        if (plan.dir == null)
+            return end;
         const post = this.hit.nearestPost(this.hit.toScreenX(end.x), this.hit.toScreenY(end.y));
-        if (post != null && ((this.wireDir === "h" && post.y === end.y) ||
-                             (this.wireDir === "v" && post.x === end.x)))
+        if (post != null && ((plan.dir === "h" && post.y === end.y) ||
+                             (plan.dir === "v" && post.x === end.x)))
             return post;
         return end;
     }
@@ -493,75 +654,64 @@ export class TouchController {
         // start at the nearest post, else the finger, snapped to the grid
         const post = this.hit.nearestPost(sx, sy);
         const start: GridPoint = post ?? this.wireFingerGrid(sx, sy);
-        this.wireStart = start;
-        this.wireSegStart = start;
-        this.wireDir = null;
-        this.wireElbows = [];
+        this.wirePlan = new WirePlanner(start);
         this.wireEnd = start;
         this.setupWireOverlay();
         this.drawWirePreview();
     }
 
-    // track the finger; lock the run to horizontal/vertical, and when the
-    // finger moves a full grid step off the locked axis, commit the run so
-    // far and start a new one at the elbow
+    // Track the finger. The planner locks the run to horizontal/vertical and
+    // reports an elbow when the finger turns clearly off the locked axis; the
+    // run so far is then committed and a new one starts at the elbow.
     private wireMove(sx: number, sy: number): void {
+        const plan = this.wirePlan;
+        if (plan == null)
+            return;
         const f = this.wireFingerGrid(sx, sy);
-        if (this.wireDir == null) {
-            const dx = f.x - this.wireSegStart.x, dy = f.y - this.wireSegStart.y;
-            if (Math.max(Math.abs(dx), Math.abs(dy)) < TouchController.GRID) {
-                this.wireEnd = this.wireSegStart;
-                this.drawWirePreview();
-                return;
-            }
-            this.wireDir = Math.abs(dx) >= Math.abs(dy) ? "h" : "v";
-        }
-        if (this.wireDir === "h" && Math.abs(f.y - this.wireSegStart.y) >= TouchController.GRID) {
-            const elbow: GridPoint = { x: f.x, y: this.wireSegStart.y };
-            this.commitWireSegment(this.wireSegStart, elbow);
-            this.wireElbows.push(elbow);
-            this.wireSegStart = elbow;
-            this.wireDir = "v";
-        } else if (this.wireDir === "v" && Math.abs(f.x - this.wireSegStart.x) >= TouchController.GRID) {
-            const elbow: GridPoint = { x: this.wireSegStart.x, y: f.y };
-            this.commitWireSegment(this.wireSegStart, elbow);
-            this.wireElbows.push(elbow);
-            this.wireSegStart = elbow;
-            this.wireDir = "h";
-        }
-        this.wireEnd = this.wireConstrainedEnd(sx, sy);
+        const prevSeg = plan.segStart;
+        const elbow = plan.move(f, TouchController.GRID);
+        if (elbow != null)
+            this.commitWireSegment(prevSeg, elbow);
+        this.wireEnd = plan.dir == null ? plan.segStart : this.wireConstrainedEnd(sx, sy);
         this.drawWirePreview();
     }
 
-    // ---- dashed preview overlay ----
+    // ---- dashed preview overlays ----
 
-    private setupWireOverlay(): void {
-        if (this.wireOverlay == null) {
-            const c = document.createElement("canvas");
+    // an overlay canvas exactly over the circuit canvas, for dashed previews
+    private makeOverlay(existing: HTMLCanvasElement | null): [HTMLCanvasElement, CanvasRenderingContext2D | null] {
+        let c = existing;
+        if (c == null) {
+            c = document.createElement("canvas");
             c.style.cssText = "position:absolute;pointer-events:none;z-index:5;";
             this.wrapper.appendChild(c);
-            this.wireOverlay = c;
         }
         // sit exactly over the circuit canvas, so canvas pixels line up
-        this.wireOverlay.style.left = this.cv.offsetLeft + "px";
-        this.wireOverlay.style.top = this.cv.offsetTop + "px";
-        this.wireOverlay.style.width = this.cv.clientWidth + "px";
-        this.wireOverlay.style.height = this.cv.clientHeight + "px";
+        c.style.left = this.cv.offsetLeft + "px";
+        c.style.top = this.cv.offsetTop + "px";
+        c.style.width = this.cv.clientWidth + "px";
+        c.style.height = this.cv.clientHeight + "px";
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        this.wireOverlay.width = Math.max(1, Math.round(this.cv.clientWidth * dpr));
-        this.wireOverlay.height = Math.max(1, Math.round(this.cv.clientHeight * dpr));
-        this.wireOverlay.style.display = "";
-        this.wireOverlayCtx = this.wireOverlay.getContext("2d");
-        this.wireOverlayCtx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+        c.width = Math.max(1, Math.round(this.cv.clientWidth * dpr));
+        c.height = Math.max(1, Math.round(this.cv.clientHeight * dpr));
+        c.style.display = "";
+        const ctx = c.getContext("2d");
+        ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return [c, ctx];
+    }
+
+    private setupWireOverlay(): void {
+        [this.wireOverlay, this.wireOverlayCtx] = this.makeOverlay(this.wireOverlay);
     }
 
     private drawWirePreview(): void {
         const ctx = this.wireOverlayCtx;
-        if (ctx == null || this.wireOverlay == null)
+        const plan = this.wirePlan;
+        if (ctx == null || this.wireOverlay == null || plan == null)
             return;
         const w = this.wireOverlay.clientWidth, h = this.wireOverlay.clientHeight;
         ctx.clearRect(0, 0, w, h);
-        const pts = [this.wireStart, ...this.wireElbows, this.wireEnd];
+        const pts = [plan.start, ...plan.elbows, this.wireEnd];
         const hasLength = pts.some((p, i) => i > 0 && (p.x !== pts[i - 1].x || p.y !== pts[i - 1].y));
         ctx.save();
         if (hasLength) {
@@ -583,8 +733,8 @@ export class TouchController {
             ctx.arc(this.hit.toScreenX(p.x), this.hit.toScreenY(p.y), r, 0, Math.PI * 2);
             ctx.fill();
         };
-        dot(this.wireStart, 3);
-        for (const p of this.wireElbows)
+        dot(plan.start, 3);
+        for (const p of plan.elbows)
             dot(p, 4);
         if (hasLength)
             dot(this.wireEnd, 3);
@@ -596,6 +746,161 @@ export class TouchController {
             this.wireOverlay.style.display = "none";
             this.wireOverlayCtx?.clearRect(0, 0, this.wireOverlay.width, this.wireOverlay.height);
         }
+    }
+
+    // ---- box selection (edit mode): long-press empty canvas, then drag ----
+
+    private beginBoxSelect(): void {
+        this.gesture = "selectBox";
+        this.app.mouse.clearSelection();
+        this.host.hideSelectionBar();
+        const gx = this.hit.toGridX(this.canvasX(this.startX));
+        const gy = this.hit.toGridY(this.canvasY(this.startY));
+        this.selAnchor = { x: gx, y: gy };
+        this.selCurrent = { x: gx, y: gy };
+        this.selCount = 0;
+        this.setupSelOverlay();
+        this.drawSelRect();
+        navigator.vibrate?.(10);
+    }
+
+    private setupSelOverlay(): void {
+        [this.selOverlay, this.selOverlayCtx] = this.makeOverlay(this.selOverlay);
+    }
+
+    private drawSelRect(): void {
+        const ctx = this.selOverlayCtx;
+        if (ctx == null || this.selOverlay == null)
+            return;
+        const w = this.selOverlay.clientWidth, h = this.selOverlay.clientHeight;
+        ctx.clearRect(0, 0, w, h);
+        const x1 = this.hit.toScreenX(Math.min(this.selAnchor.x, this.selCurrent.x));
+        const y1 = this.hit.toScreenY(Math.min(this.selAnchor.y, this.selCurrent.y));
+        const x2 = this.hit.toScreenX(Math.max(this.selAnchor.x, this.selCurrent.x));
+        const y2 = this.hit.toScreenY(Math.max(this.selAnchor.y, this.selCurrent.y));
+        ctx.save();
+        ctx.fillStyle = "rgba(10, 132, 255, 0.08)";
+        ctx.strokeStyle = "#0a84ff";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.rect(x1, y1, Math.max(x2 - x1, 1), Math.max(y2 - y1, 1));
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+    }
+
+    private hideSelOverlay(): void {
+        if (this.selOverlay != null) {
+            this.selOverlay.style.display = "none";
+            this.selOverlayCtx?.clearRect(0, 0, this.selOverlay.width, this.selOverlay.height);
+        }
+    }
+
+    // ---- selection actions (the action bar) ----
+
+    private selectedElms(): CircuitElm[] {
+        return this.app.ui.elmList.filter((ce: CircuitElm) => ce.isSelected());
+    }
+
+    // bounding box of a set of elements, in grid coordinates
+    private static unionBox(elms: CircuitElm[]): { x: number; y: number; width: number; height: number } | null {
+        let box: { x: number; y: number; x2: number; y2: number } | null = null;
+        for (const ce of elms) {
+            const bb = ce.boundingBox;
+            if (bb == null)
+                continue;
+            if (box == null)
+                box = { x: bb.x, y: bb.y, x2: bb.x + bb.width, y2: bb.y + bb.height };
+            else {
+                box.x = Math.min(box.x, bb.x);
+                box.y = Math.min(box.y, bb.y);
+                box.x2 = Math.max(box.x2, bb.x + bb.width);
+                box.y2 = Math.max(box.y2, bb.y + bb.height);
+            }
+        }
+        return box == null ? null : { x: box.x, y: box.y, width: box.x2 - box.x, height: box.y2 - box.y };
+    }
+
+    // the same, but from the elements' own coordinates (x, y, x2, y2) instead
+    // of their bounding boxes, so it stays right for elements that have not
+    // been drawn yet (their bounding boxes are still the narrow ones from
+    // construction; see copySelection)
+    private static postsBox(elms: CircuitElm[]): { x: number; y: number; x2: number; y2: number } | null {
+        let box: { x: number; y: number; x2: number; y2: number } | null = null;
+        for (const ce of elms) {
+            const x1 = Math.min(ce.x, ce.x2), y1 = Math.min(ce.y, ce.y2);
+            const x2 = Math.max(ce.x, ce.x2), y2 = Math.max(ce.y, ce.y2);
+            if (box == null)
+                box = { x: x1, y: y1, x2, y2 };
+            else {
+                box.x = Math.min(box.x, x1);
+                box.y = Math.min(box.y, y1);
+                box.x2 = Math.max(box.x2, x2);
+                box.y2 = Math.max(box.y2, y2);
+            }
+        }
+        return box;
+    }
+
+    // Duplicate the selection and move the copies beside the originals, one
+    // grid clear of them, so they never land on top of what they copy.
+    // (doPaste() on its own puts them at the circuit's edge.) The paste is
+    // asynchronous, so the move has to wait for it to finish.
+    async copySelection(): Promise<void> {
+        const sel = this.selectedElms();
+        if (sel.length === 0) {
+            this.host.hideSelectionBar();
+            return;
+        }
+        const orig = TouchController.unionBox(sel);
+        try {
+            this.app.commands.setMenuSelection();
+            await this.app.commands.doPaste(this.app.commands.copyOfSelectedElms());
+            const copies = this.selectedElms();
+            if (orig != null && copies.length > 0) {
+                // A fresh paste has not been drawn yet, so the copies' bounding
+                // boxes are still the narrow ones from construction (elements
+                // widen them in draw()). The copies are exact duplicates of
+                // the selection, though, so their true box is the originals'
+                // box translated by the same offset as their posts.
+                const origPosts = TouchController.postsBox(sel);
+                const copyPosts = TouchController.postsBox(copies);
+                if (origPosts != null && copyPosts != null) {
+                    const dx0 = copyPosts.x - origPosts.x, dy0 = copyPosts.y - origPosts.y;
+                    const right: [number, number] = [orig.width + TouchController.GRID - dx0, -dy0];
+                    const down: [number, number] = [-dx0, orig.height + TouchController.GRID - dy0];
+                    const shift = copies.every(ce => ce.allowMove(right[0], right[1])) ? right
+                        : copies.every(ce => ce.allowMove(down[0], down[1])) ? down : null;
+                    if (shift != null) {
+                        for (const ce of copies)
+                            ce.move(shift[0], shift[1]);
+                        this.app.needAnalyze();
+                    }
+                }
+            }
+        } finally {
+            this.host.hideSelectionBar();
+            this.app.repaint();
+        }
+    }
+
+    // Delete the selection. doDelete() pushes undo, so the edit bar's Undo
+    // brings the elements back.
+    deleteSelection(): void {
+        if (this.selectedElms().length === 0) {
+            this.host.hideSelectionBar();
+            return;
+        }
+        this.app.commands.doDelete(true);
+        this.host.hideSelectionBar();
+        this.app.repaint();
+    }
+
+    cancelSelection(): void {
+        this.app.mouse.clearSelection();
+        this.host.hideSelectionBar();
+        this.app.repaint();
     }
 
     // ---- place mode ----

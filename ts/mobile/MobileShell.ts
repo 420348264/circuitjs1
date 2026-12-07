@@ -48,6 +48,8 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
     private runBtn: HTMLButtonElement;
     private viewBar: HTMLDivElement;
     private editBar: HTMLDivElement;
+    private selBar: HTMLDivElement;
+    private selLabel: HTMLSpanElement;
     private modeBar: HTMLDivElement;
     private modeLabel: HTMLSpanElement;
     private verticalBtn: HTMLButtonElement;
@@ -102,6 +104,17 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
         this.editBar.appendChild(this.barBtn("✓", t("Done"), () => this.setMode("view"), "mPrimary"));
         this.editBar.hidden = true;
         this.root.appendChild(this.editBar);
+
+        // ---- selection bar (box selection in edit mode) ----
+        this.selBar = this.div("mSelBar");
+        this.selLabel = document.createElement("span");
+        this.selLabel.className = "mModeLabel";
+        this.selBar.appendChild(this.selLabel);
+        this.selBar.appendChild(this.btn("mChip", t("Copy"), () => { void this.touch.copySelection(); }));
+        this.selBar.appendChild(this.btn("mChip mDanger", t("Delete"), () => this.touch.deleteSelection()));
+        this.selBar.appendChild(this.btn("mChip", t("Cancel"), () => this.touch.cancelSelection()));
+        this.selBar.hidden = true;
+        this.root.appendChild(this.selBar);
 
         // ---- mode bar (placing an element / drawing wires) ----
         this.modeBar = this.div("mModeBar");
@@ -225,6 +238,7 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
             this.placeClass = null;
         this.viewBar.hidden = m !== "view";
         this.editBar.hidden = m === "view";
+        this.selBar.hidden = true;
         this.modeBar.hidden = m !== "place" && m !== "wire";
         this.verticalBtn.hidden = m !== "place";
         document.body.dataset.mode = m;
@@ -321,6 +335,17 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
             parts.push(";");
         }
         return parts.join(",");
+    }
+
+    // ---- selection bar (box selection) ----
+
+    showSelectionBar(count: number): void {
+        this.selLabel.textContent = t("Selected") + " " + count;
+        this.selBar.hidden = false;
+    }
+
+    hideSelectionBar(): void {
+        this.selBar.hidden = true;
     }
 
     // ---- sheets ----

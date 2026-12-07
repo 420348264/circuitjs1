@@ -157,7 +157,7 @@ body.mBody input, body.mBody textarea, body.mBody select {
     border-top: 1px solid var(--m-line);
 }
 
-.mBottomBar[hidden], .mModeBar[hidden], .mChip[hidden] {
+.mBottomBar[hidden], .mModeBar[hidden], .mSelBar[hidden], .mChip[hidden] {
     display: none;
 }
 
@@ -196,7 +196,7 @@ body.mBody input, body.mBody textarea, body.mBody select {
     font-weight: 600;
 }
 
-.mModeBar {
+.mModeBar, .mSelBar {
     position: absolute;
     left: calc(8px + env(safe-area-inset-left));
     right: calc(8px + env(safe-area-inset-right));
@@ -228,6 +228,10 @@ body.mBody input, body.mBody textarea, body.mBody select {
     background: #252b33;
     color: var(--m-text);
     font-size: 14px;
+}
+
+.mChip.mDanger {
+    color: #ff8a80;
 }
 
 .mChip[aria-pressed="true"], .mChip.mChipStrong {

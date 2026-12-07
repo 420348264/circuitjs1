@@ -37,6 +37,26 @@ class Touch {
         await this.send("touchEnd", []);
     }
 
+    async longPressDrag(a: Pt, b: Pt, steps = 10) {
+        await this.send("touchStart", [a]);
+        // past the 500ms long-press: box selection starts, then the drag draws the box
+        await this.page.waitForTimeout(650);
+        for (let i = 1; i <= steps; i++) {
+            await this.send("touchMove", [[a[0] + (b[0] - a[0]) * i / steps, a[1] + (b[1] - a[1]) * i / steps]]);
+            await this.page.waitForTimeout(20);
+        }
+        await this.send("touchEnd", []);
+    }
+
+    async dragPath(pts: Pt[]) {
+        await this.send("touchStart", [pts[0]]);
+        for (const p of pts.slice(1)) {
+            await this.send("touchMove", [p]);
+            await this.page.waitForTimeout(20);
+        }
+        await this.send("touchEnd", []);
+    }
+
     async pinch(c: Pt, d0: number, d1: number, steps = 10) {
         const pts = (d: number): Pt[] => [[c[0] - d / 2, c[1]], [c[0] + d / 2, c[1]]];
         await this.send("touchStart", pts(d0));
@@ -212,4 +232,179 @@ test("in edit mode, a resistor can be added from the palette and wired up", asyn
     await expect.poll(pos).not.toEqual(p0);
     await page.locator(".mEditBar .mBarBtn", { hasText: "Undo" }).tap();
     await expect.poll(pos).toEqual(p0);
+});
+
+// three resistors in a row; the box in the tests frames the first two
+const THREE_RESISTORS =
+    "$ 1 5.0E-6 10.391409633455755 50 5 50\n" +
+    "r 128 128 128 192 0 100.0\n" +
+    "r 256 128 256 192 0 1000.0\n" +
+    "r 448 128 448 192 0 100.0\n";
+
+const BLANK = "$ 1 5.0E-6 10 50 5.0\n";
+
+// open() also waits for the title to change, which a ?cct= circuit never does
+async function openCircuit(page: Page, cct: string, minElms: number): Promise<string[]> {
+    const errors: string[] = [];
+    page.on("pageerror", e => errors.push(e.message));
+    page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+    await page.goto("mobile.html?uitest=1&cct=" + encodeURIComponent(cct));
+    await page.waitForFunction(n => (window as any).__app?.mouse != null && (window as any).__app.elmList.length >= n, minElms);
+    return errors;
+}
+
+async function editMode(page: Page) {
+    await page.locator(".mBarBtn", { hasText: "Edit" }).tap();
+    await expect(page.locator(".mEditBar")).toBeVisible();
+}
+
+function selectedCount(page: Page): Promise<number> {
+    return page.evaluate(() => (window as any).__app.elmList.filter((e: any) => e.selected).length);
+}
+
+// page points framing the first two resistors, with a margin so the press
+// starts on clearly empty canvas (outside HitTest's fingertip radius).
+// The circuit is centered first (mobile centering leaves only a 48-unit
+// margin), so the corners are clamped into the canvas.
+async function boxAroundFirstTwo(page: Page): Promise<[Pt, Pt]> {
+    const corners = await page.evaluate(() => {
+        const app = (window as any).__app;
+        app.centerCircuit();
+        app.repaint();
+        const r = app.ui.cv.getBoundingClientRect();
+        const t = app.transform;
+        const res = app.elmList.filter((e: any) => e.constructor.name === "ResistorElm");
+        const s = (gx: number, gy: number): Pt => [r.left + gx * t[0] + t[4], r.top + gy * t[3] + t[5]];
+        const b0 = res[0].boundingBox, b1 = res[1].boundingBox;
+        const a = s(b0.x, b0.y), b = s(b1.x + b1.width, b1.y + b1.height);
+        const M = 28; // > HitTest.RADIUS (22px), small enough to stay on screen
+        const clampX = (x: number) => Math.max(r.left + 2, Math.min(r.left + r.width - 2, x));
+        const clampY = (y: number) => Math.max(r.top + 2, Math.min(r.top + r.height - 2, y));
+        return [[clampX(a[0] - M), clampY(a[1] - M)], [clampX(b[0] + M), clampY(b[1] + M)]] as [Pt, Pt];
+    });
+    return corners;
+}
+
+function resistorPositions(page: Page): Promise<[number, number][]> {
+    return page.evaluate(() => (window as any).__app.elmList
+        .filter((e: any) => e.constructor.name === "ResistorElm")
+        .map((e: any) => [e.x, e.y] as [number, number]));
+}
+
+test("long-press box-selects two resistors; Copy puts the copies beside them", async ({ page }) => {
+    const errors = await openCircuit(page, THREE_RESISTORS, 3);
+    const touch = await Touch.create(page);
+    await editMode(page);
+    const [a, b] = await boxAroundFirstTwo(page);
+    await touch.longPressDrag(a, b);
+    await expect(page.locator(".mSelBar")).toBeVisible();
+    await expect(page.locator(".mSelBar .mModeLabel")).toContainText("2");
+    await expect.poll(() => selectedCount(page)).toBe(2);
+
+    const before = await resistorPositions(page);
+    await page.locator(".mSelBar .mChip").nth(0).tap(); // Copy
+    await expect(page.locator(".mSelBar")).toBeHidden();
+    const after = await resistorPositions(page);
+    expect(after.length).toBe(before.length + 2);
+    // the copies sit to the right of the originals, not on top of them
+    const orig = new Set(before.map(([x, y]) => x + "," + y));
+    const copies = after.filter(([x, y]) => !orig.has(x + "," + y));
+    expect(copies.length).toBe(2);
+    for (const [x] of copies)
+        expect(x).toBeGreaterThan(256);
+    expect(errors).toEqual([]);
+});
+
+test("long-press box-selects; Delete removes them and Undo brings them back", async ({ page }) => {
+    const errors = await openCircuit(page, THREE_RESISTORS, 3);
+    const touch = await Touch.create(page);
+    await editMode(page);
+    const [a, b] = await boxAroundFirstTwo(page);
+    await touch.longPressDrag(a, b);
+    await expect(page.locator(".mSelBar")).toBeVisible();
+    await page.locator(".mSelBar .mChip").nth(1).tap(); // Delete
+    await expect(page.locator(".mSelBar")).toBeHidden();
+    await expect.poll(() => page.evaluate(() => (window as any).__app.elmList.length)).toBe(1);
+    await expect(page.locator(".mEditBar .mBarBtn", { hasText: "Undo" })).toBeEnabled();
+    await page.locator(".mEditBar .mBarBtn", { hasText: "Undo" }).tap();
+    await expect.poll(() => page.evaluate(() => (window as any).__app.elmList.length)).toBe(3);
+    expect(errors).toEqual([]);
+});
+
+test("long-press on an element still opens its sheet, not box selection", async ({ page }) => {
+    const errors = await openCircuit(page, THREE_RESISTORS, 3);
+    const touch = await Touch.create(page);
+    await editMode(page);
+    const c = await elmCenter(page, "ResistorElm");
+    await touch.longPressDrag(c, c); // hold, without moving
+    await expect(page.locator(".mSheet")).toBeVisible();
+    await expect(page.locator(".mSelBar")).toBeHidden();
+    expect(errors).toEqual([]);
+});
+
+test("a near-straight wire with jitter stays one wire", async ({ page }) => {
+    const errors = await openCircuit(page, BLANK, 0);
+    const touch = await Touch.create(page);
+    await editMode(page);
+    await page.locator(".mEditBar .mBarBtn", { hasText: "Wire" }).tap();
+    const count = () => page.evaluate(() => (window as any).__app.elmList.length);
+    const n0 = await count();
+    // a horizontal run with +/-6 grid units of vertical wobble: under the
+    // 2-grid turn threshold the whole way, so no elbow
+    const pts: Pt[] = [];
+    for (let x = 128; x <= 288; x += 16)
+        pts.push(await toPage(page, x, 128 + ((x / 16) % 2 === 0 ? 6 : -6)));
+    await touch.dragPath(pts);
+    await expect.poll(count).toBe(n0 + 1);
+    const wire = await page.evaluate(() => {
+        const e = (window as any).__app.elmList.at(-1);
+        return [e.constructor.name, e.x, e.y, e.x2, e.y2];
+    });
+    expect(wire[0]).toBe("WireElm");
+    expect(wire[2]).toBe(wire[4]); // horizontal: y === y2
+    await page.locator(".mModeBar .mChip", { hasText: "Done" }).tap();
+    expect(errors).toEqual([]);
+});
+
+test("an L-shaped wire still turns", async ({ page }) => {
+    const errors = await openCircuit(page, BLANK, 0);
+    const touch = await Touch.create(page);
+    await editMode(page);
+    await page.locator(".mEditBar .mBarBtn", { hasText: "Wire" }).tap();
+    const count = () => page.evaluate(() => (window as any).__app.elmList.length);
+    const n0 = await count();
+    const pts: Pt[] = [];
+    for (let x = 128; x <= 256; x += 16)
+        pts.push(await toPage(page, x, 128));
+    for (let y = 144; y <= 256; y += 16)
+        pts.push(await toPage(page, 256, y));
+    await touch.dragPath(pts);
+    await expect.poll(count).toBe(n0 + 2);
+    const wires = await page.evaluate(() => (window as any).__app.elmList.slice(-2)
+        .map((e: any) => [e.constructor.name, e.x, e.y, e.x2, e.y2]));
+    expect(wires[0][0]).toBe("WireElm");
+    expect(wires[0][2]).toBe(wires[0][4]); // first leg horizontal: y === y2
+    expect(wires[1][0]).toBe("WireElm");
+    expect(wires[1][1]).toBe(wires[1][3]); // second leg vertical: x === x2
+    await page.locator(".mModeBar .mChip", { hasText: "Done" }).tap();
+    expect(errors).toEqual([]);
+});
+
+test.describe("box selection labels in Chinese", () => {
+    test.use({ locale: "zh-CN" });
+
+    test("the action bar reads 复制 / 删除 / 取消", async ({ page }) => {
+        const errors = await openCircuit(page, THREE_RESISTORS, 3);
+        const touch = await Touch.create(page);
+        await page.locator(".mBarBtn", { hasText: "编辑" }).tap();
+        await expect(page.locator(".mEditBar")).toBeVisible();
+        const [a, b] = await boxAroundFirstTwo(page);
+        await touch.longPressDrag(a, b);
+        await expect(page.locator(".mSelBar")).toBeVisible();
+        await expect(page.locator(".mSelBar .mModeLabel")).toHaveText("已选 2");
+        await expect(page.locator(".mSelBar .mChip").nth(0)).toHaveText("复制");
+        await expect(page.locator(".mSelBar .mChip").nth(1)).toHaveText("删除");
+        await expect(page.locator(".mSelBar .mChip").nth(2)).toHaveText("取消");
+        expect(errors).toEqual([]);
+    });
 });
