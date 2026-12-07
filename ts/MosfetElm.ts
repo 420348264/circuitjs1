@@ -268,6 +268,15 @@ export class MosfetElm extends CircuitElm {
         this.setVoltageColor(g, this.nodes[2].v);
         CircuitElm.drawThickLine(g, this.drn[0], this.drn[1]);
 
+        // draw operating region indicator on channel
+        if (this.showOperatingRegion()) {
+            const regionColor = this.mode === 0 ? Color.gray :         // cutoff
+                this.mode === 1 ? new Color(64, 128, 255) :  // linear/triode - blue
+                new Color(0, 192, 0);     // saturation - green
+            g.setColor(regionColor);
+            CircuitElm.drawThickLine(g, this.src[1], this.drn[1], 6);
+        }
+
         // draw line connecting source and drain
         const segments = 6;
         this.setPowerColor(g, true);

@@ -650,6 +650,7 @@ export class UIManager {
             (this.app as any).startCircuitLink == null);
         this.app.showPropsOnCreate = this.getOptionFromStorage("showPropsOnCreate", false);
         this.app.showPropsOnClick = this.getOptionFromStorage("showPropsOnClick", true);
+        this.menus.operatingRegionCheckItem.setState(this.getOptionFromStorage("showOperatingRegion", false));
         this.menus.crossHairCheckItem.setState(this.getOptionFromStorage("crossHair", false));
         this.menus.euroResistorCheckItem.setState(euroSetting);
         this.menus.euroResistorCheckItem.setCommand({

@@ -1423,6 +1423,7 @@ export abstract class CircuitElm implements Editable {
     getShortcut(): number { return 0; }
     showValues(): boolean { return CircuitElm.app.menus.showValuesCheckItem.getState(); }
     showPower(): boolean { return CircuitElm.app.menus.powerCheckItem.getState(); }
+    showOperatingRegion(): boolean { return CircuitElm.app.menus.operatingRegionCheckItem.getState(); }
     showEuroResistors(): boolean { return CircuitElm.app.menus.euroResistorCheckItem.getState(); }
     showOhmSymbol(): boolean { return CircuitElm.app.menus.showOhmCheckItem.getState(); }
     useSmallGrid(): boolean { return CircuitElm.app.menus.smallGridCheckItem.getState(); }

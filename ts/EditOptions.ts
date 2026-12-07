@@ -122,10 +122,15 @@ export class EditOptions implements Editable {
         }
         if (n === 19)
             return new EditInfo("Value Label Font Size", CircuitElm.valueFontSize);
+        if (n === 20) {
+            const ei = new EditInfo("", 0, -1, -1);
+            ei.checkbox = new Checkbox("Show Operating Region", this.app.menus.operatingRegionCheckItem.getState());
+            return ei;
+        }
 
         // add new options here (before the adjustTimeStep conditional below)
 
-        if (n === 20 && this.sim.adjustTimeStep)
+        if (n === 21 && this.sim.adjustTimeStep)
             return new EditInfo("Minimum time step size (s)", this.sim.minTimeStep, 0, 0).setPositive();
 
         // do not add new options here because they will be hidden unless adjustTimeStep is set
@@ -243,7 +248,11 @@ export class EditOptions implements Editable {
         }
         if (n === 19)
             CircuitElm.setValueFontSize(ei.value > 0 ? Math.trunc(ei.value) : 12);
-        if (n === 20 && ei.value > 0)
+        if (n === 20) {
+            this.app.menus.operatingRegionCheckItem.setState(ei.checkbox!.getState());
+            this.app.ui.setOptionInStorage("showOperatingRegion", this.app.menus.operatingRegionCheckItem.getState());
+        }
+        if (n === 21 && ei.value > 0)
             this.sim.minTimeStep = ei.value;
     }
 

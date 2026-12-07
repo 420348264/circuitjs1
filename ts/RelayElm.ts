@@ -87,6 +87,10 @@ export class RelayElm extends CircuitElm {
     // fractional position, between 0 and 1 inclusive
     d_position: number = 0;
 
+    // track time current has been above/below threshold to filter transients
+    onThresholdTime: number = 0;
+    offThresholdTime: number = 0;
+
     // integer position, can be 0 (off), 1 (on), 2 (in between)
     i_position: number = 0;
 
@@ -403,6 +407,7 @@ export class RelayElm extends CircuitElm {
         for (let i = 0; i !== this.poleCount(); i++)
             this.switchCurrent[i] = this.switchCurCount[i] = 0;
         this.d_position = this.i_position = 0;
+        this.onThresholdTime = this.offThresholdTime = 0;
 
         // preserve onState because if we don't, Relay Flip-Flop gets left in a weird state on reset.
         // onState = false;
@@ -436,13 +441,22 @@ export class RelayElm extends CircuitElm {
         this.ind.startIteration(this.nodes[this.nCoil1].v - this.nodes[this.nCoil3].v);
         const absCurrent = Math.abs(this.coilCurrent);
 
+        // require current to be sustained above/below threshold for a minimum
+        // time before switching, to filter brief transients like back-EMF spikes
+        const minHoldTime = this.switchingTime() * 0.5;
+
         if (this.onState) {
             // on or turning on.  check if we need to turn off
             if (absCurrent < this.offCurrent()) {
-                // turning off, set switch to intermediate position
-                this.onState    = false;
-                this.i_position = 2;
+                this.offThresholdTime += CircuitElm.sim.timeStep;
+                this.onThresholdTime = 0;
+                if (this.offThresholdTime >= minHoldTime) {
+                    // turning off, set switch to intermediate position
+                    this.onState    = false;
+                    this.i_position = 2;
+                }
             } else {
+                this.offThresholdTime = 0;
                 this.d_position += CircuitElm.sim.timeStep / this.switchingTime();
                 if (this.d_position >= 1)
                     this.d_position = this.i_position = 1;
@@ -450,10 +464,15 @@ export class RelayElm extends CircuitElm {
         } else {
             // off or turning off.  check if we need to turn on
             if (absCurrent > this.onCurrent()) {
-                // turning on, set switch to intermediate position
-                this.onState    = true;
-                this.i_position = 2;
+                this.onThresholdTime += CircuitElm.sim.timeStep;
+                this.offThresholdTime = 0;
+                if (this.onThresholdTime >= minHoldTime) {
+                    // turning on, set switch to intermediate position
+                    this.onState    = true;
+                    this.i_position = 2;
+                }
             } else {
+                this.onThresholdTime = 0;
                 this.d_position -= CircuitElm.sim.timeStep / this.switchingTime();
                 if (this.d_position <= 0)
                     this.d_position = this.i_position = 0;

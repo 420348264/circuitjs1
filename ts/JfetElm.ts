@@ -18,6 +18,7 @@
 */
 
 import { MosfetElm } from "./MosfetElm";
+import { Color } from "./Color";
 import { Diode } from "./Diode";
 import { Graphics } from "./Graphics";
 import { Point } from "./Point";
@@ -67,6 +68,17 @@ export class JfetElm extends MosfetElm {
         this.setVoltageColor(g, this.nodes[2].v);
         CircuitElm.drawThickLine(g, this.drn[0], this.drn[1]);
         CircuitElm.drawThickLine(g, this.drn[1], this.drn[2]);
+
+        // draw operating region indicator on channel (same as MosfetElm;
+        // JfetElm overrides draw() so it does not inherit the MOSFET coloring)
+        if (this.showOperatingRegion()) {
+            const regionColor = this.mode === 0 ? Color.gray :         // cutoff
+                this.mode === 1 ? new Color(64, 128, 255) :  // linear/triode - blue
+                new Color(0, 192, 0);     // saturation - green
+            g.setColor(regionColor);
+            CircuitElm.drawThickLine(g, this.src[1], this.drn[1], 6);
+        }
+
         this.setVoltageColor(g, this.nodes[0].v);
         CircuitElm.drawThickLine(g, this.point1, this.gatePt);
         g.fillPolygon(this.arrowPoly);

@@ -274,6 +274,7 @@ export class Menus {
     recoverItem              = new MenuItem();
     saveFileItem             = new MenuItem();
     importFromDropboxItem    = new MenuItem();
+    importFromSchematicItem  = new MenuItem();
     undoItem                 = new MenuItem();
     redoItem                 = new MenuItem();
     cutItem                  = new MenuItem();
@@ -312,6 +313,7 @@ export class Menus {
     smallGridCheckItem       = new CheckItem();
     crossHairCheckItem       = new CheckItem();
     showValuesCheckItem      = new CheckItem(true);
+    operatingRegionCheckItem = new CheckItem();
     conductanceCheckItem     = new CheckItem();
     euroResistorCheckItem    = new CheckItem();
     showOhmCheckItem         = new CheckItem();
@@ -392,6 +394,8 @@ export class Menus {
             iconHtml("doc-text", "Import From Text..."), "file", "importfromtext");
         fileMenu.addMenuItem(this.importFromDropboxItem,
             iconHtml("dropbox", "Import From Dropbox..."), "file", "importfromdropbox");
+        fileMenu.addMenuItem(this.importFromSchematicItem,
+            iconHtml("image", "Import from Schematic Image..."), "file", "importfromschematic");
 
         if (this.isElectron()) {
             fileMenu.addMenuItem(this.saveFileItem,
@@ -474,6 +478,9 @@ export class Menus {
             this.app.setPowerBarEnable();
         }});
         optMenu.addCheckItem(this.showValuesCheckItem, "Show Values");
+        optMenu.addCheckItem(this.operatingRegionCheckItem, "Show Operating Region");
+        this.operatingRegionCheckItem.setCommand({ execute: () =>
+            this.app.ui?.setOptionInStorage("showOperatingRegion", this.operatingRegionCheckItem.getState()) });
         //optMenu.addCheckItem(this.conductanceCheckItem, "Show Conductance");
         optMenu.addCheckItem(this.smallGridCheckItem, "Small Grid");
         this.smallGridCheckItem.setCommand({ execute: () => this.app.setGrid() });

@@ -33,6 +33,7 @@ import { ExportAsLocalFileDialog } from "./ExportAsLocalFileDialog";
 import { LoadFile } from "./UIManager";
 import { CommandPalette } from "./CommandPalette";
 import { ImportFromTextDialog } from "./ImportFromTextDialog";
+import { ImportFromSchematicDialog } from "./ImportFromSchematicDialog";
 import { EditSubcircuitModelDialog } from "./EditSubcircuitModelDialog";
 // registers HookRegistry.editPinLayout
 import "./EditPinLayoutDialog";
@@ -79,6 +80,8 @@ export class CommandManager {
             new ImportFromTextDialog(this.app);
         if (item == "importfromdropbox")
             CirSim.dialogShowing = new (window as any).ImportFromDropboxDialog(this.app);
+        if (item == "importfromschematic")
+            new ImportFromSchematicDialog(this.app);
         if (item == "exportasurl") {
             this.doExportAsUrl();
             this.app.unsavedChanges = false;
