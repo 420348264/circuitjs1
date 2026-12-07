@@ -63,6 +63,20 @@ export class TouchController {
     private longPressTimer: ReturnType<typeof setTimeout> | null = null;
     private dragElm: CircuitElm | null = null;
     private placeCount = 0;
+    private wrapper: HTMLElement;
+
+    // orthogonal wire drawing (wire mode): the polyline is planned in grid
+    // coordinates and previewed dashed on an overlay canvas; real WireElms
+    // are only created (one per straight run) when a segment is committed
+    // — at an elbow, or when the finger lifts. Nothing is drawn by the
+    // simulator while the finger is still down.
+    private wireStart: GridPoint = { x: 0, y: 0 };
+    private wireSegStart: GridPoint = { x: 0, y: 0 };
+    private wireDir: "h" | "v" | null = null;
+    private wireElbows: GridPoint[] = [];
+    private wireEnd: GridPoint = { x: 0, y: 0 };
+    private wireOverlay: HTMLCanvasElement | null = null;
+    private wireOverlayCtx: CanvasRenderingContext2D | null = null;
 
     // pinch state
     private pinchS0 = 1;
@@ -75,6 +89,7 @@ export class TouchController {
     constructor(app: CirSim, host: TouchHost, wrapper: HTMLElement) {
         this.app = app;
         this.host = host;
+        this.wrapper = wrapper;
         this.cv = app.ui.cv;
         this.hit = new HitTest(app);
         const opts = { capture: true, passive: false };
@@ -222,8 +237,7 @@ export class TouchController {
             this.sendMouse("mousemove", x + this.offX, y + this.offY);
             break;
         case "wire": {
-            const p = this.wireTarget(this.canvasX(x), this.canvasY(y));
-            this.sendMouse("mousemove", p[0], p[1]);
+            this.wireMove(this.canvasX(x), this.canvasY(y));
             break;
         }
         case "place":
@@ -273,13 +287,13 @@ export class TouchController {
             this.sendMouse("mouseup", x + this.offX, y + this.offY);
             break;
         case "wire":
-            if (cancelled)
-                this.dropDragElm();
-            else {
-                const p = this.wireTarget(this.canvasX(x), this.canvasY(y));
-                this.sendMouse("mousemove", p[0], p[1]);
+            if (!cancelled) {
+                // finish the run at the finger's current spot, then create
+                // the last segment; the preview never becomes a wire on its own
+                this.wireMove(this.canvasX(x), this.canvasY(y));
+                this.commitWireSegment(this.wireSegStart, this.wireEnd);
             }
-            this.sendMouse("mouseup", x, y);
+            this.hideWireOverlay();
             this.app.mouse.setMouseElm(null);
             break;
         case "place":
@@ -304,8 +318,8 @@ export class TouchController {
             this.dragElm = null;
             break;
         case "wire":
-            this.dropDragElm();
-            this.sendMouse("mouseup", this.lastX, this.lastY);
+            // the run in progress is only a dashed preview: nothing to undo
+            this.hideWireOverlay();
             break;
         case "place":
             this.app.mouse.cancelToolbarDrag();
@@ -432,31 +446,155 @@ export class TouchController {
         this.sendMouse("mousemove", x + this.offX, y + this.offY);
     }
 
-    // ---- wire mode ----
+    // ---- wire mode: orthogonal runs, committed per segment ----
 
-    // where the wire's end goes for a finger at (sx, sy) in canvas px: the nearest post, if
-    // there is one close by, else the finger itself (MouseManager snaps it to the grid)
-    private wireTarget(sx: number, sy: number): [number, number] {
-        const r = this.cv.getBoundingClientRect();
-        const p = this.hit.nearestPost(sx, sy, HitTest.RADIUS);
-        if (p != null)
-            return [r.left + this.hit.toScreenX(p.x), r.top + this.hit.toScreenY(p.y)];
-        return [r.left + sx, r.top + sy];
+    static readonly GRID = 16;
+
+    private snapGrid(v: number): number {
+        return Math.round(v / TouchController.GRID) * TouchController.GRID;
+    }
+
+    // finger position in grid coordinates, snapped to the grid
+    private wireFingerGrid(sx: number, sy: number): GridPoint {
+        return { x: this.snapGrid(this.hit.toGridX(sx)), y: this.snapGrid(this.hit.toGridY(sy)) };
+    }
+
+    // the end of the current segment for a finger at (sx, sy) in canvas px:
+    // locked to the segment's axis, snapping to a post on the same axis
+    // when there is one close by (a post off the axis would break the run)
+    private wireConstrainedEnd(sx: number, sy: number): GridPoint {
+        const f = this.wireFingerGrid(sx, sy);
+        if (this.wireDir == null)
+            return f;
+        const end: GridPoint = this.wireDir === "h"
+            ? { x: f.x, y: this.wireSegStart.y }
+            : { x: this.wireSegStart.x, y: f.y };
+        const post = this.hit.nearestPost(this.hit.toScreenX(end.x), this.hit.toScreenY(end.y));
+        if (post != null && ((this.wireDir === "h" && post.y === end.y) ||
+                             (this.wireDir === "v" && post.x === end.x)))
+            return post;
+        return end;
+    }
+
+    // one synthetic press-drag-release: MouseManager creates a WireElm,
+    // snaps it to the grid and commits it (with undo + recovery write)
+    private commitWireSegment(from: GridPoint, to: GridPoint): void {
+        if (from.x === to.x && from.y === to.y)
+            return;
+        this.sendMouse("mousedown", this.gridToClientX(from.x), this.gridToClientY(from.y));
+        this.sendMouse("mousemove", this.gridToClientX(to.x), this.gridToClientY(to.y));
+        this.sendMouse("mouseup", this.gridToClientX(to.x), this.gridToClientY(to.y));
     }
 
     private beginWire(sx: number, sy: number): void {
         if (this.isReadOnly())
             return;
         this.gesture = "wire";
-        const p = this.wireTarget(sx, sy);
-        this.sendMouse("mousedown", p[0], p[1]);
+        // start at the nearest post, else the finger, snapped to the grid
+        const post = this.hit.nearestPost(sx, sy);
+        const start: GridPoint = post ?? this.wireFingerGrid(sx, sy);
+        this.wireStart = start;
+        this.wireSegStart = start;
+        this.wireDir = null;
+        this.wireElbows = [];
+        this.wireEnd = start;
+        this.setupWireOverlay();
+        this.drawWirePreview();
     }
 
-    private dropDragElm(): void {
-        const m = this.app.mouse;
-        if (m.dragElm != null) {
-            m.dragElm.delete();
-            m.dragElm = null;
+    // track the finger; lock the run to horizontal/vertical, and when the
+    // finger moves a full grid step off the locked axis, commit the run so
+    // far and start a new one at the elbow
+    private wireMove(sx: number, sy: number): void {
+        const f = this.wireFingerGrid(sx, sy);
+        if (this.wireDir == null) {
+            const dx = f.x - this.wireSegStart.x, dy = f.y - this.wireSegStart.y;
+            if (Math.max(Math.abs(dx), Math.abs(dy)) < TouchController.GRID) {
+                this.wireEnd = this.wireSegStart;
+                this.drawWirePreview();
+                return;
+            }
+            this.wireDir = Math.abs(dx) >= Math.abs(dy) ? "h" : "v";
+        }
+        if (this.wireDir === "h" && Math.abs(f.y - this.wireSegStart.y) >= TouchController.GRID) {
+            const elbow: GridPoint = { x: f.x, y: this.wireSegStart.y };
+            this.commitWireSegment(this.wireSegStart, elbow);
+            this.wireElbows.push(elbow);
+            this.wireSegStart = elbow;
+            this.wireDir = "v";
+        } else if (this.wireDir === "v" && Math.abs(f.x - this.wireSegStart.x) >= TouchController.GRID) {
+            const elbow: GridPoint = { x: this.wireSegStart.x, y: f.y };
+            this.commitWireSegment(this.wireSegStart, elbow);
+            this.wireElbows.push(elbow);
+            this.wireSegStart = elbow;
+            this.wireDir = "h";
+        }
+        this.wireEnd = this.wireConstrainedEnd(sx, sy);
+        this.drawWirePreview();
+    }
+
+    // ---- dashed preview overlay ----
+
+    private setupWireOverlay(): void {
+        if (this.wireOverlay == null) {
+            const c = document.createElement("canvas");
+            c.style.cssText = "position:absolute;pointer-events:none;z-index:5;";
+            this.wrapper.appendChild(c);
+            this.wireOverlay = c;
+        }
+        // sit exactly over the circuit canvas, so canvas pixels line up
+        this.wireOverlay.style.left = this.cv.offsetLeft + "px";
+        this.wireOverlay.style.top = this.cv.offsetTop + "px";
+        this.wireOverlay.style.width = this.cv.clientWidth + "px";
+        this.wireOverlay.style.height = this.cv.clientHeight + "px";
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        this.wireOverlay.width = Math.max(1, Math.round(this.cv.clientWidth * dpr));
+        this.wireOverlay.height = Math.max(1, Math.round(this.cv.clientHeight * dpr));
+        this.wireOverlay.style.display = "";
+        this.wireOverlayCtx = this.wireOverlay.getContext("2d");
+        this.wireOverlayCtx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    private drawWirePreview(): void {
+        const ctx = this.wireOverlayCtx;
+        if (ctx == null || this.wireOverlay == null)
+            return;
+        const w = this.wireOverlay.clientWidth, h = this.wireOverlay.clientHeight;
+        ctx.clearRect(0, 0, w, h);
+        const pts = [this.wireStart, ...this.wireElbows, this.wireEnd];
+        const hasLength = pts.some((p, i) => i > 0 && (p.x !== pts[i - 1].x || p.y !== pts[i - 1].y));
+        ctx.save();
+        if (hasLength) {
+            ctx.strokeStyle = "#0a84ff";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([7, 5]);
+            ctx.beginPath();
+            pts.forEach((p, i) => {
+                const x = this.hit.toScreenX(p.x), y = this.hit.toScreenY(p.y);
+                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+            ctx.setLineDash([]);
+        }
+        // dots: start, elbows, current end
+        ctx.fillStyle = "#0a84ff";
+        const dot = (p: GridPoint, r: number) => {
+            ctx.beginPath();
+            ctx.arc(this.hit.toScreenX(p.x), this.hit.toScreenY(p.y), r, 0, Math.PI * 2);
+            ctx.fill();
+        };
+        dot(this.wireStart, 3);
+        for (const p of this.wireElbows)
+            dot(p, 4);
+        if (hasLength)
+            dot(this.wireEnd, 3);
+        ctx.restore();
+    }
+
+    private hideWireOverlay(): void {
+        if (this.wireOverlay != null) {
+            this.wireOverlay.style.display = "none";
+            this.wireOverlayCtx?.clearRect(0, 0, this.wireOverlay.width, this.wireOverlay.height);
         }
     }
 

@@ -92,3 +92,53 @@ describe("callDeepSeekApi (fetch stubbed, no real network)", () => {
             .rejects.toThrow("Network error");
     });
 });
+
+describe("schematic import Chinese translations", () => {
+    // Every string the dialog shows through Locale.LS() must have a zh entry,
+    // or the dialog falls back to English on a Chinese phone.
+    const KEYS = [
+        "Import from Schematic Image",
+        "Import from Schematic Image...",
+        "Choose a photo, screenshot or scan of a schematic. It will be analyzed by the DeepSeek API and converted to a circuit.",
+        "No image selected",
+        "Choose Image...",
+        "Analyze",
+        "Analyzing...",
+        "Import Circuit",
+        "Change",
+        "Ready",
+        "Status: ",
+        "DeepSeek API Key: ",
+        "(not set)",
+        "Enter your DeepSeek API key:",
+        "API key required.",
+        "Please select an image first.",
+        "Analyzing schematic...",
+        "Analysis complete. Review and click Import Circuit.",
+        "No circuit text to import.",
+        "Image too large (max 10MB)",
+        "Please select an image file.",
+        "Image loaded. Click Analyze.",
+        "Could not read image file.",
+        "Network error. Check connection and retry.",
+        "Invalid API key. Click Change to update.",
+        "API rate limit reached. Wait a moment and retry.",
+        "Could not identify circuit components. Try a clearer image.",
+        "API error. Try again.",
+        "Get your API key at DeepSeek Platform: ",
+    ];
+
+    it("locale_zh.txt has every dialog string", async () => {
+        const { Locale } = await import("./Locale");
+        const fs = await import("node:fs");
+        const path = await import("node:path");
+        const { fileURLToPath } = await import("node:url");
+        const here = path.dirname(fileURLToPath(import.meta.url));
+        const text = fs.readFileSync(path.join(here, "public", "locale", "locale_zh.txt"), "utf-8");
+        const map = Locale.processLocale(text);
+        for (const key of KEYS) {
+            expect(map.get(key), `missing zh entry for ${JSON.stringify(key)}`).toBeTruthy();
+            expect(map.get(key)).not.toBe(key);
+        }
+    });
+});

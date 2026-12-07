@@ -72,6 +72,30 @@ await Locale.load();
 }
 
 const app = new CirSim();
+
+// Autosave restore (mobile only): if the page was not opened with a
+// specific circuit in the URL, reopen the autosaved recovery copy from
+// localStorage, so an accidental close loses nothing. Setting
+// startCircuitText before init() makes init() load it as the start
+// circuit, so the default-circuit load never races it. A bad entry is
+// ignored and the default circuit loads instead.
+{
+    const qp = new URLSearchParams(window.location.search);
+    const wantsCircuit = ["cct", "ctz", "startCircuit", "startCircuitLink", "test", "testlist", "testui"]
+        .some(k => qp.has(k));
+    if (!wantsCircuit) {
+        try {
+            const saved = window.localStorage.getItem("circuitRecovery");
+            // the recovery copy is written by UndoManager.writeRecoveryToStorage(),
+            // which stores dumpCircuit() output: XML ("<cir ...>") in current builds,
+            // legacy text ("$ 1 ...") in older ones. Accept both; anything else is
+            // ignored and the default circuit loads instead.
+            const t = saved.trimStart();
+            if (saved != null && (t.startsWith("<cir") || t.startsWith("$ 1") || t.startsWith("$ 3")))
+                app.startCircuitText = saved;
+        } catch (e) { /* localStorage unavailable: use the default circuit */ }
+    }
+}
 await app.init({ SimulationManager, UIManager: MobileUIManager as typeof UIManager, ImageExporter, CommandManager,
                  CircuitLoader, registerElements, registerLastElements });
 

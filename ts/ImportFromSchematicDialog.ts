@@ -91,7 +91,7 @@ export class ImportFromSchematicDialog extends Dialog {
 
         // Status label
         this.statusLabel = document.createElement("div");
-        this.statusLabel.textContent = "Status: " + Locale.LS("Ready");
+        this.statusLabel.textContent = Locale.LS("Status: ") + Locale.LS("Ready");
         this.statusLabel.style.marginTop = "8px";
         this.dialogEl.appendChild(this.statusLabel);
 
@@ -128,12 +128,24 @@ export class ImportFromSchematicDialog extends Dialog {
         const keyPanel = document.createElement("div");
         keyPanel.style.cssText = "display:flex;gap:8px;align-items:center;margin-top:8px;";
         this.apiKeyLabel = document.createElement("div");
-        this.apiKeyLabel.textContent = "DeepSeek API Key: " + maskApiKey(getApiKey());
+        this.updateApiKeyLabel();
         keyPanel.appendChild(this.apiKeyLabel);
         const changeKeyButton = document.createElement("button");
         changeKeyButton.textContent = Locale.LS("Change");
         keyPanel.appendChild(changeKeyButton);
         this.dialogEl.appendChild(keyPanel);
+
+        // Hint: where to get a DeepSeek API key
+        const keyHint = document.createElement("div");
+        keyHint.style.cssText = "margin-top:4px;font-size:12px;color:#666;";
+        keyHint.textContent = Locale.LS("Get your API key at DeepSeek Platform: ");
+        const keyLink = document.createElement("a");
+        keyLink.href = "https://platform.deepseek.com/api_keys";
+        keyLink.target = "_blank";
+        keyLink.rel = "noopener";
+        keyLink.textContent = "platform.deepseek.com";
+        keyHint.appendChild(keyLink);
+        this.dialogEl.appendChild(keyHint);
 
         // Hidden file input
         this.fileInput = document.createElement("input");
@@ -165,15 +177,32 @@ export class ImportFromSchematicDialog extends Dialog {
             const newKey = window.prompt(Locale.LS("Enter your DeepSeek API key:"), getApiKey());
             if (newKey != null && newKey.trim() !== "") {
                 setApiKey(newKey.trim());
-                this.apiKeyLabel.textContent = "DeepSeek API Key: " + maskApiKey(newKey.trim());
+                this.updateApiKeyLabel();
             }
         });
 
         this.show();
     }
 
+    private updateApiKeyLabel(): void {
+        const key = getApiKey();
+        this.apiKeyLabel.textContent = Locale.LS("DeepSeek API Key: ") +
+            (key ? maskApiKey(key) : Locale.LS("(not set)"));
+    }
+
+    // Translate an error thrown by callDeepSeekApi(). The static messages go
+    // through Locale.LS(); the dynamic "API error (HTTP N)" one is matched
+    // and rebuilt so the number survives translation.
+    private localizeError(err: any): string {
+        const msg = String(err?.message || "");
+        const m = msg.match(/^API error \(HTTP (\d+)\)\. Try again\.$/);
+        if (m)
+            return Locale.LS("API error. Try again.") + " (HTTP " + m[1] + ")";
+        return Locale.LS(msg || "Network error. Check connection and retry.");
+    }
+
     setStatus(msg: string): void {
-        this.statusLabel.textContent = "Status: " + msg;
+        this.statusLabel.textContent = Locale.LS("Status: ") + msg;
     }
 
     async loadImageFile(file: File): Promise<void> {
@@ -243,7 +272,7 @@ export class ImportFromSchematicDialog extends Dialog {
             }
             apiKey = entered.trim();
             setApiKey(apiKey);
-            this.apiKeyLabel.textContent = "DeepSeek API Key: " + maskApiKey(apiKey);
+            this.updateApiKeyLabel();
         }
         if (!this.imageDataUrl) {
             this.setStatus(Locale.LS("Please select an image first."));
@@ -264,7 +293,7 @@ export class ImportFromSchematicDialog extends Dialog {
         } catch (err: any) {
             this.analyzeButton.disabled = false;
             this.analyzeButton.textContent = Locale.LS("Analyze");
-            this.setStatus(Locale.LS(err?.message || "Network error. Check connection and retry."));
+            this.setStatus(this.localizeError(err));
         }
     }
 

@@ -60,6 +60,9 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
     private elementSheet: ElementSheet | null = null;
     private wasRunningBeforeHide = false;
     private lastTitle: string | null = null;
+    // last circuit text written to the recovery copy by autosave; null until
+    // the first autosave tick has taken a baseline (see autosaveTick)
+    private lastAutosavedDump: string | null = null;
 
     constructor(app: CirSim, ui: UIManager) {
         this.app = app;
@@ -125,6 +128,17 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
         window.visualViewport?.addEventListener("resize", () => this.app.repaint());
         // keep undo/redo buttons in step with the undo stacks
         setInterval(() => this.updateUndoButtons(), 500);
+
+        // autosave: every 2s, if the circuit changed, refresh the recovery
+        // copy in localStorage (restored on next open, see mobile-main.ts).
+        // The baseline starts empty on purpose: the first tick records the
+        // circuit on screen without writing, so opening a link or a shared
+        // circuit (?cct=/startCircuit) can never clobber the recovery copy
+        // of a previous session unseen.
+        setInterval(() => this.autosaveTick(), 2000);
+        // flush once more when the page goes away, so an edit made inside
+        // the last 2s window is not lost
+        document.addEventListener("pagehide", () => this.flushAutosave());
     }
 
     // ---- small DOM helpers ----
@@ -493,6 +507,7 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
             this.sheet.close();
             app.commands.menuPerformed("file", "importfromschematic");
         }));
+        list.appendChild(this.btn("mRow", "💾 " + t("Save circuit to phone"), () => this.saveCircuitToPhone()));
         list.appendChild(this.btn("mRow", "🖥 " + t("Open full version"), () => {
             window.location.href = "circuitjs.html?ctz=" + this.compressedCircuit();
         }));
@@ -521,6 +536,97 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
 
     private compressedCircuit(): string {
         return (window as any).LZString.compressToEncodedURIComponent(this.app.dumpCircuit());
+    }
+
+    // ---- save the circuit to the phone ----
+
+    private circuitFileName(): string {
+        const base = (this.lastTitle ?? "CircuitJS").replace(/[\\/:*?"<>|]/g, "").trim() || "CircuitJS";
+        const d = new Date();
+        const p = (n: number) => String(n).padStart(2, "0");
+        return `${base}-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.txt`;
+    }
+
+    private async saveCircuitToPhone(): Promise<void> {
+        this.sheet.close();
+        const text = this.app.dumpCircuit();
+        const filename = this.circuitFileName();
+        // iOS Safari: the share sheet lets the user save the file wherever
+        // they want (Files, iCloud Drive, ...). Anything else falls back
+        // to a plain download.
+        try {
+            const file = new File([text], filename, { type: "text/plain" });
+            if (navigator.canShare?.({ files: [file] })) {
+                await navigator.share({ files: [file], title: this.lastTitle ?? "CircuitJS" });
+                return;
+            }
+        } catch (e) {
+            if ((e as any)?.name === "AbortError")
+                return; // the user closed the share sheet
+            // any other share failure: fall through to the download below
+        }
+        try {
+            const blob = new Blob([text], { type: "text/plain" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            this.toast(t("Circuit saved"));
+        } catch (e) {
+            this.toast(t("Couldn't save circuit"));
+        }
+    }
+
+    // ---- autosave (recovery copy in localStorage) ----
+
+    private autosaveTick(): void {
+        let dump: string;
+        try {
+            dump = this.app.dumpCircuit(false);
+        } catch (e) {
+            return;
+        }
+        if (this.lastAutosavedDump == null) {
+            // first tick: take a baseline without writing, so a recovery
+            // copy from a previous session is never clobbered unseen
+            this.lastAutosavedDump = dump;
+            return;
+        }
+        if (dump === this.lastAutosavedDump)
+            return;
+        this.lastAutosavedDump = dump;
+        this.writeRecovery();
+    }
+
+    // Write the recovery copy, but only when the circuit on screen is newer
+    // than the last autosaved baseline. This keeps pagehide/visibilitychange
+    // from clobbering a previous session's recovery copy with a circuit the
+    // user merely opened (e.g. a ?cct= link) without editing. (Element
+    // creation already writes the recovery copy directly in endDrag, so a
+    // draw made before the first tick is not lost either.)
+    private flushAutosave(): void {
+        let dump: string;
+        try {
+            dump = this.app.dumpCircuit(false);
+        } catch (e) {
+            return;
+        }
+        if (this.lastAutosavedDump == null || dump === this.lastAutosavedDump)
+            return;
+        this.lastAutosavedDump = dump;
+        this.writeRecovery();
+    }
+
+    private writeRecovery(): void {
+        try {
+            this.app.undoManager?.writeRecoveryToStorage();
+        } catch (e) {
+            // localStorage may be unavailable; autosave is best-effort
+        }
     }
 
     private async shareLink(): Promise<void> {
@@ -580,6 +686,7 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
 
     private onVisibilityChange(): void {
         if (document.hidden) {
+            this.flushAutosave();
             this.wasRunningBeforeHide = this.app.simIsRunning();
             if (this.wasRunningBeforeHide)
                 this.app.setSimRunning(false);
