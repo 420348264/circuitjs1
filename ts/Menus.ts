@@ -274,7 +274,6 @@ export class Menus {
     recoverItem              = new MenuItem();
     saveFileItem             = new MenuItem();
     importFromDropboxItem    = new MenuItem();
-    importFromSchematicItem  = new MenuItem();
     undoItem                 = new MenuItem();
     redoItem                 = new MenuItem();
     cutItem                  = new MenuItem();
@@ -394,8 +393,6 @@ export class Menus {
             iconHtml("doc-text", "Import From Text..."), "file", "importfromtext");
         fileMenu.addMenuItem(this.importFromDropboxItem,
             iconHtml("dropbox", "Import From Dropbox..."), "file", "importfromdropbox");
-        fileMenu.addMenuItem(this.importFromSchematicItem,
-            iconHtml("image", "Import from Schematic Image..."), "file", "importfromschematic");
 
         if (this.isElectron()) {
             fileMenu.addMenuItem(this.saveFileItem,

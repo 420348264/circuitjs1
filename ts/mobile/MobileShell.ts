@@ -528,10 +528,7 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
             this.sheet.close();
             app.commands.menuPerformed("file", "importfromtext");
         }));
-        list.appendChild(this.btn("mRow", "🖼 " + t("Import from schematic image"), () => {
-            this.sheet.close();
-            app.commands.menuPerformed("file", "importfromschematic");
-        }));
+        list.appendChild(this.btn("mRow", "📂 " + t("Import circuit from file"), () => this.importCircuitFromFile()));
         list.appendChild(this.btn("mRow", "💾 " + t("Save circuit to phone"), () => this.saveCircuitToPhone()));
         list.appendChild(this.btn("mRow", "🖥 " + t("Open full version"), () => {
             window.location.href = "circuitjs.html?ctz=" + this.compressedCircuit();
@@ -604,6 +601,55 @@ export class MobileShell implements TouchHost, ElementSheetHost, PaletteHost {
         } catch (e) {
             this.toast(t("Couldn't save circuit"));
         }
+    }
+
+    // ---- import a circuit from a local file ----
+
+    // Counterpart of saveCircuitToPhone(): reads back the .txt file it
+    // writes (XML <cir ...> dump; the legacy "$ ..." text format is also
+    // accepted, matching what the loader itself understands).
+    private importCircuitFromFile(): void {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = ".txt,text/plain";
+        input.style.display = "none";
+        input.addEventListener("change", () => {
+            const file = input.files?.[0];
+            input.remove();
+            if (file)
+                void this.readCircuitFile(file);
+        });
+        document.body.appendChild(input);
+        // iOS Safari only opens the file picker from inside the user
+        // gesture, so click first and close the sheet afterwards.
+        input.click();
+        this.sheet.close();
+    }
+
+    private async readCircuitFile(file: File): Promise<void> {
+        let text: string;
+        try {
+            text = await file.text();
+        } catch (e) {
+            this.toast(t("Couldn't import circuit"));
+            return;
+        }
+        const trimmed = text.trimStart();
+        if (!trimmed.startsWith("<cir") && !trimmed.startsWith("$ ")) {
+            // not a circuit dump: leave the current circuit untouched
+            this.toast(t("Not a circuit file"));
+            return;
+        }
+        try {
+            await this.app.importCircuitFromText(text, false);
+        } catch (e) {
+            this.toast(t("Couldn't import circuit"));
+            return;
+        }
+        const title = file.name.replace(/\.txt$/i, "").trim();
+        if (title)
+            this.setTitle(title);
+        this.toast(t("Circuit imported"));
     }
 
     // ---- autosave (recovery copy in localStorage) ----
